@@ -1,0 +1,153 @@
+# =====================================================================
+# Pedidos360 - Arquitectura KAFKA con Docker Compose
+#
+#   * 3 nodos ZOOKEEPER  (ensemble / quorum: tolera la caida de 1 nodo)
+#   * 3 BROKERS Kafka    (replicacion x3: tolera la caida de 1 broker sin perder datos)
+#   * kafka-init         (crea los topicos: 3 particiones x 3 replicas)
+#
+# Levantar solo Kafka (archivo independiente y funcional):
+#   docker compose -f infra/kafka/docker-compose.kafka.yml up -d
+# Kafka UI va en su propio archivo (docker-compose.kafka-ui.yml) o ya viene incluido en el
+# docker-compose.yml de la raiz junto con RabbitMQ y los microservicios.
+#
+# Memoria aproximada: 3 x ZK (~200 MB) + 3 x broker (~600 MB) = ~2.4 GB -> usar EC2 t3.large (8 GB).
+# =====================================================================
+name: pedidos360
+
+x-zookeeper: &zookeeper
+  image: confluentinc/cp-zookeeper:7.6.1
+  restart: unless-stopped
+  environment: &zookeeper-env
+    ZOOKEEPER_CLIENT_PORT: 2181
+    ZOOKEEPER_TICK_TIME: 2000
+    ZOOKEEPER_INIT_LIMIT: 10
+    ZOOKEEPER_SYNC_LIMIT: 5
+    # Los 3 miembros del ensemble: <host>:<puerto-de-seguidores>:<puerto-de-eleccion-de-lider>
+    ZOOKEEPER_SERVERS: "zookeeper1:2888:3888;zookeeper2:2888:3888;zookeeper3:2888:3888"
+    KAFKA_HEAP_OPTS: "-Xms64m -Xmx192m"
+    # permite consultar el rol de cada nodo (leader/follower) con el comando "srvr" en la demo
+    KAFKA_OPTS: "-Dzookeeper.4lw.commands.whitelist=srvr,ruok,mntr"
+  healthcheck:
+    test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/2181'"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+    start_period: 15s
+
+x-kafka-broker: &kafka-broker
+  image: confluentinc/cp-kafka:7.6.1
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 12
+    start_period: 40s
+
+x-kafka-env: &kafka-env
+  KAFKA_ZOOKEEPER_CONNECT: "zookeeper1:2181,zookeeper2:2181,zookeeper3:2181"
+  # INTERNAL: trafico entre brokers y desde otros contenedores. EXTERNAL: acceso desde fuera de Docker.
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  # Los topicos se crean a proposito (kafka-init / kafka-admin-service), no "por accidente".
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_DELETE_TOPIC_ENABLE: "true"
+  # Valores por defecto para tolerancia a fallos
+  KAFKA_NUM_PARTITIONS: 3
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 3000
+  KAFKA_LOG_RETENTION_HOURS: 168
+  KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+
+services:
+  # ---------------- ZOOKEEPER: ensemble de 3 nodos ----------------
+  zookeeper1:
+    <<: *zookeeper
+    container_name: zookeeper1
+    hostname: zookeeper1
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 1
+
+  zookeeper2:
+    <<: *zookeeper
+    container_name: zookeeper2
+    hostname: zookeeper2
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 2
+
+  zookeeper3:
+    <<: *zookeeper
+    container_name: zookeeper3
+    hostname: zookeeper3
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 3
+
+  # ---------------- KAFKA: 3 brokers ----------------
+  kafka1:
+    <<: *kafka-broker
+    container_name: kafka1
+    hostname: kafka1
+    depends_on: &zk-healthy
+      zookeeper1:
+        condition: service_healthy
+      zookeeper2:
+        condition: service_healthy
+      zookeeper3:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 1
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka1:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9092"
+
+  kafka2:
+    <<: *kafka-broker
+    container_name: kafka2
+    hostname: kafka2
+    depends_on: *zk-healthy
+    ports:
+      - "9093:9093"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 2
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka2:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9093"
+
+  kafka3:
+    <<: *kafka-broker
+    container_name: kafka3
+    hostname: kafka3
+    depends_on: *zk-healthy
+    ports:
+      - "9094:9094"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 3
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9094"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka3:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9094"
+
+  # ---------------- Creacion de topicos (corre una vez y termina) ----------------
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka-init
+    restart: "no"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+    volumes:
+      - ./create-topics.sh:/scripts/create-topics.sh:ro
+    entrypoint: ["bash", "/scripts/create-topics.sh"]

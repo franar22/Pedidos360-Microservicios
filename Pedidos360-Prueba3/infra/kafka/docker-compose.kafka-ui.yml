@@ -1,0 +1,26 @@
+# =====================================================================
+# Kafka UI (provectuslabs/kafka-ui): consola web para administrar brokers, topicos, particiones,
+# mensajes y consumer groups.  http://localhost:8090
+#
+# Archivo independiente: se conecta al clúster levantado con docker-compose.kafka.yml
+# (mismo nombre de proyecto "pedidos360" => misma red, resuelve kafka1/kafka2/kafka3 por nombre).
+#
+#   docker compose -f infra/kafka/docker-compose.kafka.yml up -d
+#   docker compose -f infra/kafka/docker-compose.kafka-ui.yml up -d
+# (Docker avisa de "orphan containers": es normal, son los contenedores del otro archivo.)
+# =====================================================================
+name: pedidos360
+
+services:
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: pedidos360-kafka
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka1:29092,kafka2:29092,kafka3:29092"
+      KAFKA_CLUSTERS_0_ZOOKEEPER: "zookeeper1:2181,zookeeper2:2181,zookeeper3:2181"
+      DYNAMIC_CONFIG_ENABLED: "true"
+      JAVA_OPTS: "-Xms128m -Xmx384m"

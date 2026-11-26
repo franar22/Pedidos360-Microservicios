@@ -1,0 +1,356 @@
+# =====================================================================
+# Pedidos360 - Prueba 3: TODO el sistema con un solo comando
+#   * Clúster RabbitMQ de 2 nodos
+#   * Arquitectura Kafka: 3 Zookeeper + 3 brokers + creacion de topicos + Kafka UI
+#   * 4 microservicios: catalog (8081), order (8082), rabbit-admin (8083), kafka-admin (8084)
+#
+#   docker compose up -d --build                     (RDS como base de datos)
+#   docker compose --profile local-db up -d --build  (MySQL local; usar DB_HOST=mysql)
+#
+# Archivos independientes (cada uno funciona solo):
+#   infra/rabbitmq/docker-compose.rabbitmq.yml   clúster RabbitMQ
+#   infra/kafka/docker-compose.kafka.yml         Zookeeper x3 + brokers x3 + topicos
+#   infra/kafka/docker-compose.kafka-ui.yml      Kafka UI
+# Requiere el archivo .env (copiar desde .env.example). Recomendado: EC2 t3.large (8 GB).
+# =====================================================================
+name: pedidos360
+
+x-rabbit-node: &rabbit-node
+  image: rabbitmq:3.13-management
+  restart: unless-stopped
+  environment:
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-pedidos360}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-pedidos360pass}
+    RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:-pedidos360-secret-cookie}
+  volumes:
+    - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 15s
+    timeout: 10s
+    retries: 10
+    start_period: 30s
+
+
+x-zookeeper: &zookeeper
+  image: confluentinc/cp-zookeeper:7.6.1
+  restart: unless-stopped
+  environment: &zookeeper-env
+    ZOOKEEPER_CLIENT_PORT: 2181
+    ZOOKEEPER_TICK_TIME: 2000
+    ZOOKEEPER_INIT_LIMIT: 10
+    ZOOKEEPER_SYNC_LIMIT: 5
+    # Los 3 miembros del ensemble: <host>:<puerto-de-seguidores>:<puerto-de-eleccion-de-lider>
+    ZOOKEEPER_SERVERS: "zookeeper1:2888:3888;zookeeper2:2888:3888;zookeeper3:2888:3888"
+    KAFKA_HEAP_OPTS: "-Xms64m -Xmx192m"
+    # permite consultar el rol de cada nodo (leader/follower) con el comando "srvr" en la demo
+    KAFKA_OPTS: "-Dzookeeper.4lw.commands.whitelist=srvr,ruok,mntr"
+  healthcheck:
+    test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/2181'"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+    start_period: 15s
+
+x-kafka-broker: &kafka-broker
+  image: confluentinc/cp-kafka:7.6.1
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 12
+    start_period: 40s
+
+x-kafka-env: &kafka-env
+  KAFKA_ZOOKEEPER_CONNECT: "zookeeper1:2181,zookeeper2:2181,zookeeper3:2181"
+  # INTERNAL: trafico entre brokers y desde otros contenedores. EXTERNAL: acceso desde fuera de Docker.
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  # Los topicos se crean a proposito (kafka-init / kafka-admin-service), no "por accidente".
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_DELETE_TOPIC_ENABLE: "true"
+  # Valores por defecto para tolerancia a fallos
+  KAFKA_NUM_PARTITIONS: 3
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 3000
+  KAFKA_LOG_RETENTION_HOURS: 168
+  KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+
+
+x-java-service: &java-service
+  restart: on-failure
+  environment: &java-env
+    JAVA_OPTS: "-Xms128m -Xmx384m"
+    COGNITO_ISSUER_URI: ${COGNITO_ISSUER_URI}
+    CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
+    RABBITMQ_ADDRESSES: rabbit1:5672,rabbit2:5672
+    RABBITMQ_USER: ${RABBITMQ_USER:-pedidos360}
+    RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-pedidos360pass}
+    KAFKA_BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29092,kafka3:29092
+
+
+services:
+  # ================= RabbitMQ =================
+  rabbit1:
+    <<: *rabbit-node
+    container_name: rabbit1
+    hostname: rabbit1
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  rabbit2:
+    <<: *rabbit-node
+    container_name: rabbit2
+    hostname: rabbit2
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+
+  # Politica de alta disponibilidad: las colas pedidos360.* se replican en los 2 nodos
+  rabbit-setup:
+    image: curlimages/curl:8.10.1
+    restart: "no"
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+      rabbit2:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        curl -fsS -u "${RABBITMQ_USER:-pedidos360}:${RABBITMQ_PASSWORD:-pedidos360pass}"
+        -H "content-type: application/json" -X PUT
+        http://rabbit1:15672/api/policies/%2F/ha-pedidos360
+        -d '{"pattern":"^pedidos360\\.","definition":{"ha-mode":"all","ha-sync-mode":"automatic"},"apply-to":"queues"}'
+        && echo "Politica ha-pedidos360 aplicada"
+
+  # ================= Kafka =================
+  # ---------------- ZOOKEEPER: ensemble de 3 nodos ----------------
+  zookeeper1:
+    <<: *zookeeper
+    container_name: zookeeper1
+    hostname: zookeeper1
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 1
+
+  zookeeper2:
+    <<: *zookeeper
+    container_name: zookeeper2
+    hostname: zookeeper2
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 2
+
+  zookeeper3:
+    <<: *zookeeper
+    container_name: zookeeper3
+    hostname: zookeeper3
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 3
+
+  # ---------------- KAFKA: 3 brokers ----------------
+  kafka1:
+    <<: *kafka-broker
+    container_name: kafka1
+    hostname: kafka1
+    depends_on: &zk-healthy
+      zookeeper1:
+        condition: service_healthy
+      zookeeper2:
+        condition: service_healthy
+      zookeeper3:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 1
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka1:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9092"
+
+  kafka2:
+    <<: *kafka-broker
+    container_name: kafka2
+    hostname: kafka2
+    depends_on: *zk-healthy
+    ports:
+      - "9093:9093"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 2
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka2:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9093"
+
+  kafka3:
+    <<: *kafka-broker
+    container_name: kafka3
+    hostname: kafka3
+    depends_on: *zk-healthy
+    ports:
+      - "9094:9094"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 3
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9094"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka3:29092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:9094"
+
+  # ---------------- Creacion de topicos (corre una vez y termina) ----------------
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka-init
+    restart: "no"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+    volumes:
+      - ./infra/kafka/create-topics.sh:/scripts/create-topics.sh:ro
+    entrypoint: ["bash", "/scripts/create-topics.sh"]
+
+  # ---------------- Kafka UI ----------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: pedidos360-kafka
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka1:29092,kafka2:29092,kafka3:29092"
+      KAFKA_CLUSTERS_0_ZOOKEEPER: "zookeeper1:2181,zookeeper2:2181,zookeeper3:2181"
+      DYNAMIC_CONFIG_ENABLED: "true"
+      JAVA_OPTS: "-Xms128m -Xmx384m"
+
+  # ---------------- Microservicios ----------------
+  catalog-service:
+    <<: *java-service
+    build: ./catalog-service
+    container_name: catalog-service
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *java-env
+      SERVER_PORT: "8081"
+      DB_URL: jdbc:mysql://${DB_HOST}:3306/db_catalog?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/api/catalog/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  order-service:
+    <<: *java-service
+    build: ./order-service
+    container_name: order-service
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      catalog-service:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SERVER_PORT: "8082"
+      DB_URL: jdbc:mysql://${DB_HOST}:3306/db_orders?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      CATALOG_SERVICE_URL: http://catalog-service:8081
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ENABLED: ${AWS_ENABLED:-false}
+      SNS_TOPIC_ARN: ${SNS_TOPIC_ARN:-}
+      SQS_AUDITORIA_QUEUE: ${SQS_AUDITORIA_QUEUE:-pedidos360-auditoria}
+      TICKETS_BUCKET: ${TICKETS_BUCKET:-}
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8082/api/orders/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  rabbit-admin-service:
+    <<: *java-service
+    build: ./rabbit-admin-service
+    container_name: rabbit-admin-service
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SERVER_PORT: "8083"
+      RABBITMQ_MANAGEMENT_URL: http://rabbit1:15672
+    ports:
+      - "8083:8083"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8083/api/rabbit/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  kafka-admin-service:
+    <<: *java-service
+    build: ./kafka-admin-service
+    container_name: kafka-admin-service
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *java-env
+      SERVER_PORT: "8084"
+    ports:
+      - "8084:8084"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8084/api/kafka/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # ---------------- MySQL local (opcional) ----------------
+  mysql:
+    profiles: ["local-db"]
+    image: mysql:8.4
+    container_name: pedidos360-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+volumes:
+  mysql-data:

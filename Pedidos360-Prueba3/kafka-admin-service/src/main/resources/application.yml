@@ -1,0 +1,45 @@
+# =====================================================================
+# kafka-admin-service  -  administrador de Apache Kafka (topicos, configuraciones, consumer groups)
+# =====================================================================
+server:
+  port: ${SERVER_PORT:8084}
+
+spring:
+  application:
+    name: kafka-admin-service
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${COGNITO_ISSUER_URI:https://cognito-idp.us-east-1.amazonaws.com/us-east-1_ULZawCXgF}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    enabled: true
+    path: /doc/swagger-ui.html
+
+pedidos360:
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
+
+  kafka:
+    # Docker Compose: kafka1:29092,kafka2:29092,kafka3:29092   |   AWS MSK: los bootstrap brokers del clúster
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    request-timeout-ms: 8000
+    # Topicos de negocio (protegidos contra borrado accidental)
+    topics:
+      pedidos: pedidos360.pedidos.eventos
+      inventario: pedidos360.inventario.eventos
+      dlt: pedidos360.dlt

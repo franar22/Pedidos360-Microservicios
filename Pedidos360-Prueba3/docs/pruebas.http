@@ -1,0 +1,209 @@
+### Pruebas manuales (VS Code "REST Client" o IntelliJ HTTP Client)
+### Reemplaza @gw por la URL de API Gateway (o http://localhost si pruebas directo contra los puertos) y @token por el JWT de Cognito
+@gw = https://TU_API_ID.execute-api.us-east-1.amazonaws.com
+@token = PEGAR_AQUI_EL_JWT
+
+### 0. Salud (publico, sin token)
+GET {{gw}}/api/catalog/health
+
+### 1. Sin token -> 401 (API Gateway rechaza)
+GET {{gw}}/api/orders
+
+### 2. Catalogo
+GET {{gw}}/api/catalog/products
+Authorization: Bearer {{token}}
+
+### 3. Crear pedido (CLIENTE/OPERADOR/ADMIN) -> evento a RabbitMQ (topic) + SNS
+POST {{gw}}/api/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"items":[{"productId":1,"quantity":2}]}
+
+### 4. Aceptar pedido (ADMIN/OPERADOR): reserva stock por REST en catalog-service + ticket por cola 'tickets'
+PUT {{gw}}/api/orders/1/status
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"status":"ACEPTADO"}
+
+### 5. Ticket generado de forma asincrona (esperar ~1 s)
+GET {{gw}}/api/orders/1/ticket
+Authorization: Bearer {{token}}
+
+### 6. Bitacora escrita por el consumidor SQS (requiere AWS_ENABLED=true)
+GET {{gw}}/api/orders/1/audit
+Authorization: Bearer {{token}}
+
+### 7. Alertas de stock bajo (cola 'inventario')
+GET {{gw}}/api/catalog/alerts
+Authorization: Bearer {{token}}
+
+### ================= rabbit-admin-service (solo ADMIN) =================
+
+### 8. Crear cola (con su DLQ)
+POST {{gw}}/api/rabbit/queues
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"pedidos360.reportes.q","durable":true,"withDeadLetter":true}
+
+### 9. Validacion: nombre vacio -> 400
+POST {{gw}}/api/rabbit/queues
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":""}
+
+### 10. Crear exchange
+POST {{gw}}/api/rabbit/exchanges
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"pedidos360.reportes","type":"DIRECT"}
+
+### 11. Crear binding
+POST {{gw}}/api/rabbit/bindings
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"exchange":"pedidos360.reportes","queue":"pedidos360.reportes.q","routingKey":"reporte.diario"}
+
+### 12. Listar colas / exchanges / bindings
+GET {{gw}}/api/rabbit/queues
+Authorization: Bearer {{token}}
+
+###
+GET {{gw}}/api/rabbit/exchanges
+Authorization: Bearer {{token}}
+
+###
+GET {{gw}}/api/rabbit/bindings
+Authorization: Bearer {{token}}
+
+### 13. Estado de una cola (mensajes / consumidores)
+GET {{gw}}/api/rabbit/queues/pedidos360.notificaciones.q.dlq
+Authorization: Bearer {{token}}
+
+### 14. DLQ por mensaje corrupto (JSON invalido -> NACK -> pedidos360.notificaciones.q.dlq)
+POST {{gw}}/api/rabbit/messages
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"exchange":"pedidos360.topic","routingKey":"pedido.creado","payload":"esto no es json"}
+
+### 15. DLQ por fallo recuperable (3 reintentos y luego DLQ): correo del dominio fail.pedidos360.test
+POST {{gw}}/api/rabbit/messages
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"exchange":"pedidos360.topic","routingKey":"pedido.creado","payload":"{\"eventId\":\"demo-1\",\"type\":\"PedidoCreado\",\"version\":1,\"orderId\":999,\"customerEmail\":\"x@fail.pedidos360.test\",\"status\":\"CREADO\",\"total\":1000,\"items\":[]}"}
+
+### 16. Vaciar una cola / eliminar cola y su DLQ
+DELETE {{gw}}/api/rabbit/queues/pedidos360.reportes.q/messages
+Authorization: Bearer {{token}}
+
+###
+DELETE {{gw}}/api/rabbit/queues/pedidos360.reportes.q?withDlq=true
+Authorization: Bearer {{token}}
+
+### 17. Eliminar binding y exchange
+DELETE {{gw}}/api/rabbit/bindings?exchange=pedidos360.reportes&queue=pedidos360.reportes.q&routingKey=reporte.diario
+Authorization: Bearer {{token}}
+
+###
+DELETE {{gw}}/api/rabbit/exchanges/pedidos360.reportes
+Authorization: Bearer {{token}}
+
+
+################################################################################
+### PRUEBA 3 - KAFKA  (kafka-admin-service, solo ADMIN)
+################################################################################
+
+### K1. Brokers del clúster (deben ser 3)
+GET {{gw}}/api/kafka/cluster
+Authorization: Bearer {{token}}
+
+### K2. Listar topicos (pedidos360.pedidos.eventos, pedidos360.inventario.eventos, pedidos360.dlt)
+GET {{gw}}/api/kafka/topics
+Authorization: Bearer {{token}}
+
+### K3. Detalle: 3 particiones, replicas [1,2,3], ISR, retention.ms, cleanup.policy, min.insync.replicas
+GET {{gw}}/api/kafka/topics/pedidos360.pedidos.eventos
+Authorization: Bearer {{token}}
+
+### K4. Crear un topico nuevo (3 particiones x 3 replicas, retencion 1 dia, compactado)
+POST {{gw}}/api/kafka/topics
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"pedidos360.demo.eventos","partitions":3,"replicationFactor":3,"retentionMs":86400000,"cleanupPolicy":"COMPACT_DELETE","minInsyncReplicas":2}
+
+### K5. MODIFICAR la configuracion en vivo (retencion a 3 dias; volver cleanup.policy al default)
+PUT {{gw}}/api/kafka/topics/pedidos360.demo.eventos/config
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"set":{"retention.ms":"259200000"},"reset":["cleanup.policy"]}
+
+### K6. Aumentar particiones (solo se puede subir)
+PATCH {{gw}}/api/kafka/topics/pedidos360.demo.eventos/partitions
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"totalPartitions":6}
+
+### K7. Validaciones: nombre vacio / replicas mayores que brokers / min.insync > replicas -> 400
+POST {{gw}}/api/kafka/topics
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":" ","partitions":0,"replicationFactor":3}
+
+###
+POST {{gw}}/api/kafka/topics
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"demo.invalido","partitions":3,"replicationFactor":5}
+
+### K8. Eliminar el topico de prueba (los 3 de negocio estan protegidos: 409 salvo ?force=true)
+DELETE {{gw}}/api/kafka/topics/pedidos360.demo.eventos
+Authorization: Bearer {{token}}
+
+###
+DELETE {{gw}}/api/kafka/topics/pedidos360.pedidos.eventos
+Authorization: Bearer {{token}}
+
+### K9. Consumer groups, miembros/particiones asignadas y LAG
+GET {{gw}}/api/kafka/consumer-groups
+Authorization: Bearer {{token}}
+
+###
+GET {{gw}}/api/kafka/consumer-groups/catalog-demand-analytics
+Authorization: Bearer {{token}}
+
+###
+GET {{gw}}/api/kafka/consumer-groups/catalog-demand-analytics/lag
+Authorization: Bearer {{token}}
+
+### K10. Offsets y mensajes por particion de un topico
+GET {{gw}}/api/kafka/topics/pedidos360.pedidos.eventos/offsets
+Authorization: Bearer {{token}}
+
+### K11. Resultado del streaming: productos mas demandados (creados a partir de eventos Kafka)
+GET {{gw}}/api/catalog/analytics/top-products?limit=5
+Authorization: Bearer {{token}}
+
+################################################################################
+### K12. DLT: publicar un mensaje invalido DIRECTO al topico (se ejecuta en la EC2, no es HTTP):
+###   echo '{"eventId":null,"type":"PedidoCreado","orderId":null,"status":"CREADO"}' | \
+###     docker exec -i kafka1 kafka-console-producer --bootstrap-server kafka1:29092 --topic pedidos360.pedidos.eventos
+###   echo 'esto no es json' | docker exec -i kafka1 kafka-console-producer --bootstrap-server kafka1:29092 --topic pedidos360.pedidos.eventos
+### Resultado esperado: logs de catalog-service "DLT <- mensaje descartado ..." y 2 mensajes nuevos en el
+### topico pedidos360.dlt (Kafka UI). El servicio sigue procesando pedidos normalmente.
+###
+### Ver lo que hay en el topico desde consola:
+###   docker exec kafka1 kafka-console-consumer --bootstrap-server kafka1:29092 --topic pedidos360.pedidos.eventos --from-beginning --max-messages 5
+###   docker exec kafka1 kafka-consumer-groups --bootstrap-server kafka1:29092 --describe --group catalog-demand-analytics
+################################################################################

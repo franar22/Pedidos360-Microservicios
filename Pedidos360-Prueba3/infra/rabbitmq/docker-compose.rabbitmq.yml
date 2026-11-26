@@ -1,0 +1,61 @@
+# =====================================================================
+# Clúster RabbitMQ de 2 nodos (rabbit1 + rabbit2) con politica de alta disponibilidad.
+# Archivo independiente y funcional:
+#   docker compose -f infra/rabbitmq/docker-compose.rabbitmq.yml up -d
+# Consolas de gestion: http://localhost:15672 (rabbit1)  y  http://localhost:15673 (rabbit2)
+# =====================================================================
+name: pedidos360
+
+x-rabbit-node: &rabbit-node
+  image: rabbitmq:3.13-management
+  restart: unless-stopped
+  environment:
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-pedidos360}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-pedidos360pass}
+    RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:-pedidos360-secret-cookie}
+  volumes:
+    - ./cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 15s
+    timeout: 10s
+    retries: 10
+    start_period: 30s
+
+services:
+  rabbit1:
+    <<: *rabbit-node
+    container_name: rabbit1
+    hostname: rabbit1
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  rabbit2:
+    <<: *rabbit-node
+    container_name: rabbit2
+    hostname: rabbit2
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+
+  # Politica de alta disponibilidad: las colas pedidos360.* se replican en los 2 nodos
+  rabbit-setup:
+    image: curlimages/curl:8.10.1
+    restart: "no"
+    depends_on:
+      rabbit1:
+        condition: service_healthy
+      rabbit2:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        curl -fsS -u "${RABBITMQ_USER:-pedidos360}:${RABBITMQ_PASSWORD:-pedidos360pass}"
+        -H "content-type: application/json" -X PUT
+        http://rabbit1:15672/api/policies/%2F/ha-pedidos360
+        -d '{"pattern":"^pedidos360\\.","definition":{"ha-mode":"all","ha-sync-mode":"automatic"},"apply-to":"queues"}'
+        && echo "Politica ha-pedidos360 aplicada"
